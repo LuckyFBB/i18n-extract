@@ -2,7 +2,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import _ from 'lodash';
 import { parse, ParserOptions } from '@babel/parser';
-import babelTraverse from '@babel/traverse';
+import babelTraverse, { type NodePath } from '@babel/traverse';
 import * as babelTypes from '@babel/types';
 import generate from '@babel/generator';
 
@@ -30,6 +30,45 @@ const {
 const importVariable = importStatement
     .replace(/^import\s+|\s+from\s+/g, ',')
     .split(',')?.[1];
+
+// Follow stable bindings in their declaration scope, including chained aliases.
+const resolveI18nPath = (
+    path: NodePath<babelTypes.Node | null | undefined>,
+    seen = new Set<babelTypes.Node>(),
+): string[] | undefined => {
+    if (path.isMemberExpression()) {
+        const { property, computed } = path.node;
+        const key = computed
+            ? babelTypes.isStringLiteral(property) && property.value
+            : babelTypes.isIdentifier(property) && property.name;
+        if (!key) return;
+        const segments = resolveI18nPath(path.get('object'), seen);
+        if (segments) segments.push(key);
+        return segments;
+    }
+
+    if (!path.isIdentifier()) return;
+    const binding = path.scope.getBinding(path.node.name);
+    if (!binding) return;
+    if (
+        binding.path.isImportDefaultSpecifier() &&
+        path.node.name === importVariable
+    ) {
+        return [];
+    }
+
+    const declaration = binding.path;
+    if (
+        !binding.constant ||
+        !declaration.isVariableDeclarator() ||
+        !babelTypes.isIdentifier(declaration.node.id) ||
+        seen.has(declaration.node)
+    ) {
+        return;
+    }
+    seen.add(declaration.node);
+    return resolveI18nPath(declaration.get('init'), seen);
+};
 
 const extractI18nFromScript = (
     fileName: string,
@@ -73,6 +112,7 @@ const extractI18nFromScript = (
             },
             exit(path) {
                 removeI18N =
+                    !path.scope.getBinding(importVariable)?.referenced &&
                     keySet.size === 0 &&
                     keySet.size !== Object.keys(currObj).length;
                 if (removeI18N) {
@@ -90,25 +130,13 @@ const extractI18nFromScript = (
             },
         },
         MemberExpression(path) {
-            let node = path.node;
-            const identifiers = [];
-            while (babelTypes.isMemberExpression(node)) {
-                identifiers.unshift(
-                    (node.property as babelTypes.Identifier).name,
-                );
-                node = node.object as babelTypes.MemberExpression;
-            }
-            if (babelTypes.isIdentifier(node)) {
-                identifiers.unshift((node as babelTypes.Identifier).name);
-            }
-            if (
-                identifiers.at(0) === importVariable &&
-                !(
-                    identifiers.at(1) === 'get' &&
-                    babelTypes.isCallExpression(path.parentPath.node)
-                )
-            ) {
-                keySet.add(identifiers[identifiers.length - 1]);
+            const segments = resolveI18nPath(path);
+            if (!segments?.length) return;
+
+            // Only collect the key under this file's namespace.
+            const key = segments.pop();
+            if (key && segments.join('.') === fileKey) {
+                keySet.add(key);
                 path.skip();
             }
         },
