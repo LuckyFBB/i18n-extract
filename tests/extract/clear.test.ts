@@ -14,6 +14,52 @@ afterEach(() => {
 const importClear = () => import('../../src/extract/clear');
 
 describe('extract:clear', () => {
+    test('keeps both conditional keys on a locale alias and respects shadowing (#21)', async () => {
+        project.writeFile(
+            'src/pages/demo.tsx',
+            `import I18N from '@/utils/i18n';
+const labels = I18N.pages.demo;
+message.error(I18N.get(uploadId ? labels.P : labels.J, { val1: file.originFileObj.name }));
+function other(labels) { return labels.unused; }`,
+        );
+        project.writeFile(
+            'locales/zh-CN/index.ts',
+            tsLocaleContent({
+                pages: { demo: { P: '上传', J: '重试', unused: '废弃' } },
+            }),
+        );
+
+        const { runClear } = await importClear();
+        const { removedCount } = await runClear();
+        const content = project.readFile('locales/zh-CN/index.ts');
+        expect(content).toContain('上传');
+        expect(content).toContain('重试');
+        expect(content).not.toContain('废弃');
+        expect(removedCount).toBe(1);
+    });
+
+    test('resolves chained aliases without treating namespace names as keys', async () => {
+        project.writeFile(
+            'src/pages/demo.tsx',
+            `import I18N from '@/utils/i18n';
+const labels = I18N.pages.demo;
+const copy = labels;
+function render(labels) { return copy['P'] + labels.demo; }`,
+        );
+        project.writeFile(
+            'locales/zh-CN/index.ts',
+            tsLocaleContent({
+                pages: { demo: { P: '保留', demo: '废弃' } },
+            }),
+        );
+
+        const { runClear } = await importClear();
+        expect(await runClear()).toEqual({ removedCount: 1 });
+        const content = project.readFile('locales/zh-CN/index.ts');
+        expect(content).toContain('保留');
+        expect(content).not.toContain('废弃');
+    });
+
     test('removes unused keys and reports accurate count', async () => {
         project.writeFile(
             'src/pages/demo.tsx',
